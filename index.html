@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Iron Man Air Guitar</title>
+<meta name="claude:search" content="Iron Man style air guitar that runs in a phone browser. Uses the camera to track your hands and plays plucked guitar strings when you swipe through glowing strings. Built for casting to a TV. Similar to a webcam air harp or hand-tracking instrument.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#000;--fg:#7ff;--gold:#ffb347;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:contain}
+#bar{position:fixed;left:0;right:0;bottom:env(safe-area-inset-bottom,0px);display:flex;gap:8px;justify-content:center;padding:8px}
+button{background:rgba(0,30,40,.7);color:var(--fg);border:1px solid var(--fg);border-radius:8px;padding:8px 14px;font-size:15px}
+#st{position:fixed;left:10px;top:calc(env(safe-area-inset-top,0px) + 8px);font-size:14px;text-shadow:0 0 8px #0ff}
+#go{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:var(--bg);text-align:center;padding:20px}
+#go button{font-size:22px;padding:16px 30px;box-shadow:0 0 20px #0ff}
+#go h1{margin:0;text-shadow:0 0 14px #0ff}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="st"></div>
+<div id="bar"><button id="clr">Clear</button><button id="und">Undo</button><button id="cam">Flip camera</button></div>
+<div id="go"><h1>🎸 Iron Man Air Guitar</h1>
+<div>Hold the phone <b>landscape</b>, stand back about 2 m so both hands are visible.<br>Swipe your fingers through the glowing strings.</div>
+<button id="start">Start</button></div>
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('c'),ctx=cv.getContext('2d'),st=$('st');
+const vid=document.createElement('video');vid.playsInline=true;vid.muted=true;
+let W=1280,H=720,facing='user',running=false,mode='loading',hl=null,ac=null;
+let strings=[],cache={},lastT=-1;
+const sm=document.createElement('canvas'),sx=sm.getContext('2d',{willReadFrequently:true});
+let prevG=null,diff=null;
+const CONN=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const SC=[0,2,4,7,9];
+
+function presets(){strings=[];for(let i=0;i<6;i++){const x=W*(0.25+i*0.1),yb=H*0.88,len=H*(0.66-0.08*i);strings.push(mk(x,yb,x,yb-len));}}
+function mk(x1,y1,x2,y2){return{x1,y1,x2,y2,vib:0,cd:0}}
+function freqOf(s){const L=Math.min(.7,Math.max(.1,Math.hypot(s.x2-s.x1,s.y2-s.y1)/H));const idx=Math.round((.7-L)/.6*9);return 110*Math.pow(2,(SC[idx%5]+12*Math.floor(idx/5))/12)}
+
+function pluck(s){
+  if(!ac)return;const now=performance.now();if(now<s.cd)return;s.cd=now+160;s.vib=1;
+  const f=Math.round(freqOf(s));let b=cache[f];
+  if(!b){const sr=ac.sampleRate,n=Math.max(2,Math.round(sr/f)),len=Math.floor(sr*1.6);b=ac.createBuffer(1,len,sr);const d=b.getChannelData(0);
+    for(let i=0;i<n;i++)d[i]=Math.random()*2-1;
+    for(let i=n;i<len;i++)d[i]=0.4985*(d[i-n]+d[i-n+1]);
+    cache[f]=b;}
+  const src=ac.createBufferSource(),g=ac.createGain();src.buffer=b;g.gain.value=.7;src.connect(g).connect(ac.destination);src.start();
+}
+
+function ccw(a,b,c){return (c[1]-a[1])*(b[0]-a[0])>(b[1]-a[1])*(c[0]-a[0])}
+function seg(a,b,c,d){return ccw(a,c,d)!==ccw(b,c,d)&&ccw(a,b,c)!==ccw(a,b,d)}
+
+async function openCam(){
+  if(vid.srcObject)vid.srcObject.getTracks().forEach(t=>t.stop());
+  const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
+  vid.srcObject=s;await vid.play();
+  W=cv.width=vid.videoWidth||1280;H=cv.height=vid.videoHeight||720;
+  sm.width=64;sm.height=Math.round(64*H/W);prevG=null;presets();
+}
+
+async function loadHands(){
+  try{
+    const V="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const run=(async()=>{
+      const m=await import(V+"/vision_bundle.mjs");
+      const fs=await m.FilesetResolver.forVisionTasks(V+"/wasm");
+      return m.HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",delegate:"GPU"},runningMode:"VIDEO",numHands:2});
+    })();
+    hl=await Promise.race([run,new Promise((_,r)=>setTimeout(()=>r('timeout'),15000))]);
+    mode='hand';st.textContent='Hand mode: pinch thumb + index to draw a string, swipe fingers to play';
+  }catch(e){mode='motion';st.textContent='Motion mode: wave your hands through the strings';}
+}
+
+const hs=[{p:false,s:null},{p:false,s:null}];let prevTips={};
+
+function frame(){
+  requestAnimationFrame(frame);if(!running||vid.readyState<2)return;
+  ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(vid,0,0,W,H);ctx.restore();
+  ctx.fillStyle='rgba(0,10,20,.6)';ctx.fillRect(0,0,W,H);
+  const hands=[];
+  if(mode==='hand'&&hl&&vid.currentTime!==lastT){lastT=vid.currentTime;
+    try{const r=hl.detectForVideo(vid,performance.now());hands.length=0;(r.landmarks||[]).forEach(l=>hands.push(l.map(p=>[(1-p.x)*W,p.y*H])));window._h=hands;}catch(e){}
+  } else if(mode==='hand'){(window._h||[]).forEach(h=>hands.push(h));}
+  if(mode==='hand')handLogic(hands);
+  if(mode==='motion')motion();
+  drawStrings();drawHands(hands);
+  if(mode==='hand'){hs.forEach(h=>{if(h.p&&h.s){const c=h.c;line(h.s[0],h.s[1],c[0],c[1],'#ffb347',3,true)}})}
+}
+
+function handLogic(hands){
+  const nt={};
+  hands.forEach((h,i)=>{
+    const size=Math.hypot(h[0][0]-h[9][0],h[0][1]-h[9][1])||1;
+    const d=Math.hypot(h[4][0]-h[8][0],h[4][1]-h[8][1])/size;
+    const mid=[(h[4][0]+h[8][0])/2,(h[4][1]+h[8][1])/2],s=hs[i];
+    if(!s.p&&d<.30){s.p=true;s.s=mid;s.c=mid}
+    else if(s.p&&d>.45){s.p=false;const L=Math.hypot(mid[0]-s.s[0],mid[1]-s.s[1]);
+      if(L>H*.1){strings.push(mk(s.s[0],s.s[1],mid[0],mid[1]));if(strings.length>14)strings.splice(0,1);}s.s=null}
+    else if(s.p)s.c=mid;
+    [8,12].forEach(k=>{const key=i+'_'+k,cur=h[k],pv=prevTips[key];nt[key]=cur;
+      if(pv&&!s.p)strings.forEach(str=>{if(seg(pv,cur,[str.x1,str.y1],[str.x2,str.y2]))pluck(str)});});
+  });
+  for(let i=hands.length;i<2;i++){hs[i].p=false;hs[i].s=null}
+  prevTips=nt;
+}
+
+function motion(){
+  sx.drawImage(vid,0,0,sm.width,sm.height);
+  const im=sx.getImageData(0,0,sm.width,sm.height).data,n=sm.width*sm.height,g=new Uint8Array(n);
+  for(let i=0;i<n;i++)g[i]=(im[i*4]+im[i*4+1]+im[i*4+2])/3;
+  if(prevG){strings.forEach(s=>{let c=0;
+    for(let k=0;k<=14;k++){const t=k/14,x=s.x1+(s.x2-s.x1)*t,y=s.y1+(s.y2-s.y1)*t;
+      const px=Math.round((1-x/W)*(sm.width-1)),py=Math.round(y/H*(sm.height-1));
+      for(let dx=-1;dx<=1;dx++){const q=py*sm.width+Math.min(sm.width-1,Math.max(0,px+dx));if(Math.abs(g[q]-prevG[q])>38){c++;break}}}
+    if(c>=3)pluck(s)});}
+  prevG=g;
+}
+
+function line(x1,y1,x2,y2,col,w,dash){ctx.save();ctx.strokeStyle=col;ctx.lineWidth=w;ctx.shadowColor=col;ctx.shadowBlur=18;if(dash)ctx.setLineDash([10,8]);ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();ctx.restore()}
+function drawStrings(){
+  const t=performance.now()/1000;
+  strings.forEach(s=>{
+    ctx.save();ctx.strokeStyle=s.vib>.05?'#fff':'#5ff';ctx.lineWidth=3+s.vib*2;ctx.shadowColor='#0ff';ctx.shadowBlur=14+s.vib*20;
+    const mx=(s.x1+s.x2)/2,my=(s.y1+s.y2)/2,off=Math.sin(t*60)*s.vib*H*.03;
+    ctx.beginPath();ctx.moveTo(s.x1,s.y1);ctx.quadraticCurveTo(mx+off,my,s.x2,s.y2);ctx.stroke();ctx.restore();
+    s.vib*=.93;
+  });
+}
+function drawHands(hands){
+  hands.forEach(h=>{
+    CONN.forEach(([a,b])=>line(h[a][0],h[a][1],h[b][0],h[b][1],'#5ff',2));
+    h.forEach((p,i)=>{ctx.save();const tip=i===8||i===12;ctx.fillStyle=tip?'#ffb347':'#aff';ctx.shadowColor=tip?'#ffb347':'#0ff';ctx.shadowBlur=14;ctx.beginPath();ctx.arc(p[0],p[1],tip?8:4,0,7);ctx.fill();ctx.restore()});
+  });
+}
+
+$('clr').onclick=()=>{strings=[]};
+$('und').onclick=()=>{strings.pop()};
+$('cam').onclick=async()=>{facing=facing==='user'?'environment':'user';try{await openCam()}catch(e){st.textContent='Camera error'}};
+$('start').onclick=async()=>{
+  try{ac=new (window.AudioContext||window.webkitAudioContext)();ac.resume();}catch(e){}
+  try{await openCam()}catch(e){st.textContent='Camera blocked. Open this link directly in Chrome or Safari and allow the camera.';$('go').style.display='none';return}
+  $('go').style.display='none';running=true;st.textContent='Loading hand tracking…';
+  frame();await loadHands();
+};
+</script>
+</body>
+</html>
